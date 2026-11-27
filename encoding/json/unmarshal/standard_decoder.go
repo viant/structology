@@ -54,17 +54,7 @@ func (d *StandardDecoder) Unmarshal(data []byte, destination any) error {
 	}
 	value = value.Elem()
 	metadata := d.representation
-	if metadata == nil {
-		plan, err := shape.CompileRewrite(value.Type())
-		if err != nil {
-			return err
-		}
-		metadata, err = plan.RewriteRepresentation(nil)
-		if err != nil {
-			return err
-		}
-	}
-	if value.Type() != metadata.Original() {
+	if metadata != nil && value.Type() != metadata.Original() {
 		return fmt.Errorf("representation expects destination *%s, got %T", metadata.Original(), destination)
 	}
 	// Match encoding/json's syntax-before-mutation behavior, including discarded fields.
@@ -78,15 +68,10 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 	if hasCustomUnmarshalType(value.Type()) || (!strictUnknown && !guards && !presence && (metadata == nil || !metadata.Changed()) && !choice.HasEnum(value.Type()) && !hasDeclaredTimePolicy(value.Type()) && !hasDeclaredInputNames(value.Type(), metadata)) {
 		return json.Unmarshal(data, value.Addr().Interface())
 	}
-	if metadata == nil {
-		plan, err := shape.CompileRewrite(value.Type())
-		if err != nil {
-			return err
-		}
-		metadata, err = plan.RewriteRepresentation(nil)
-		if err != nil {
-			return err
-		}
+	// The cached linked field plan owns unchanged shapes, including recursive
+	// back-edges that have no expanded representation fields.
+	if metadata != nil && !metadata.Changed() {
+		metadata = nil
 	}
 	raw := bytes.TrimSpace(data)
 	if bytes.Equal(raw, []byte("null")) {
@@ -96,7 +81,10 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 		if value.IsNil() {
 			value.Set(reflect.New(value.Type().Elem()))
 		}
-		return decodeStandardRepresentation(raw, value.Elem(), metadata.Elem(), presence, guards, ancestors, strictUnknown)
+		if metadata != nil {
+			metadata = metadata.Elem()
+		}
+		return decodeStandardRepresentation(raw, value.Elem(), metadata, presence, guards, ancestors, strictUnknown)
 	}
 	switch value.Kind() {
 	case reflect.Struct:
@@ -179,7 +167,11 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 			} else if field.Quoted {
 				err = decodeStandardQuoted(member, target)
 			} else {
-				err = decodeStandardRepresentation(member, target, metadata.FieldShapeByIndex(field.Field.Index), presence, guards, next, strictUnknown)
+				var child *shape.Representation
+				if metadata != nil {
+					child = metadata.FieldShapeByIndex(field.Field.Index)
+				}
+				err = decodeStandardRepresentation(member, target, child, presence, guards, next, strictUnknown)
 			}
 			if err != nil {
 				if hasCustomUnmarshalType(target.Type()) {
