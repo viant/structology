@@ -37,6 +37,9 @@ func NewStandardDecoder(metadata *shape.Representation) *StandardDecoder {
 	return &StandardDecoder{representation: metadata}
 }
 func (d *StandardDecoder) Unmarshal(data []byte, destination any) error {
+	return d.unmarshal(data, destination, nil)
+}
+func (d *StandardDecoder) unmarshal(data []byte, destination any, diagnostics *rejectionState) error {
 	typ := reflect.TypeOf(destination)
 	if typ != nil && typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
@@ -62,9 +65,12 @@ func (d *StandardDecoder) Unmarshal(data []byte, destination any) error {
 	if err := json.Unmarshal(data, &valid); err != nil {
 		return err
 	}
-	return decodeStandardRepresentation(data, value, metadata, d.presence, guards, nil, d.strictUnknown)
+	return decodeStandardRepresentation(data, value, metadata, d.presence, guards, nil, d.strictUnknown, diagnostics)
 }
-func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *shape.Representation, presence bool, guards bool, ancestors []format.InputScope, strictUnknown bool) error {
+func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *shape.Representation, presence bool, guards bool, ancestors []format.InputScope, strictUnknown bool, diagnostics *rejectionState) error {
+	if diagnostics != nil && diagnostics.ctx.Err() != nil {
+		return diagnostics.ctx.Err()
+	}
 	if hasCustomUnmarshalType(value.Type()) || (!strictUnknown && !guards && !presence && (metadata == nil || !metadata.Changed()) && !choice.HasEnum(value.Type()) && !hasDeclaredTimePolicy(value.Type()) && !hasDeclaredInputNames(value.Type(), metadata)) {
 		return json.Unmarshal(data, value.Addr().Interface())
 	}
@@ -84,7 +90,7 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 		if metadata != nil {
 			metadata = metadata.Elem()
 		}
-		return decodeStandardRepresentation(raw, value.Elem(), metadata, presence, guards, ancestors, strictUnknown)
+		return decodeStandardRepresentation(raw, value.Elem(), metadata, presence, guards, ancestors, strictUnknown, diagnostics)
 	}
 	switch value.Kind() {
 	case reflect.Struct:
@@ -155,12 +161,18 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 			}
 			if policy := plan.timePolicies[index]; policy != nil {
 				err = assignDeclaredTime(target, policy, member)
+				if err != nil && diagnostics.record(value.Type(), field.Field.Name, key, member, err) {
+					continue
+				}
 			} else if enumeration != nil {
 				if field.Quoted {
 					return fmt.Errorf("enumAccept conflicts with json string option")
 				}
 				converted, e := enumeration.DecodeJSON(member)
 				if e != nil {
+					if diagnostics.record(value.Type(), field.Field.Name, key, member, e) {
+						continue
+					}
 					return e
 				}
 				err = json.Unmarshal(converted, target.Addr().Interface())
@@ -171,7 +183,14 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 				if metadata != nil {
 					child = metadata.FieldShapeByIndex(field.Field.Index)
 				}
-				err = decodeStandardRepresentation(member, target, child, presence, guards, next, strictUnknown)
+				pushed := false
+				if diagnostics != nil {
+					pushed = diagnostics.push(InputStep{Owner: value.Type(), Field: field.Field.Name, Name: key})
+				}
+				err = decodeStandardRepresentation(member, target, child, presence, guards, next, strictUnknown, diagnostics)
+				if diagnostics != nil {
+					diagnostics.pop(pushed)
+				}
 			}
 			if err != nil {
 				if hasCustomUnmarshalType(target.Type()) {
@@ -198,8 +217,22 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 		}
 		return first
 	case reflect.Slice, reflect.Array, reflect.Map:
+		index := 0
+		collectionState := diagnostics
+		if value.Kind() == reflect.Map {
+			collectionState = nil
+		}
 		return decodeRawCollection(raw, value, metadata, false, func(member []byte, target reflect.Value, child *shape.Representation) error {
-			return decodeStandardRepresentation(member, target, child, presence, guards, ancestors, strictUnknown)
+			pushed := false
+			if collectionState != nil {
+				pushed = collectionState.push(InputStep{Index: index})
+				index++
+			}
+			err := decodeStandardRepresentation(member, target, child, presence, guards, ancestors, strictUnknown, collectionState)
+			if collectionState != nil {
+				collectionState.pop(pushed)
+			}
+			return err
 		})
 	default:
 		return json.Unmarshal(raw, value.Addr().Interface())
