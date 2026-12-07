@@ -125,7 +125,12 @@ func (c *wireCompiler) value(t reflect.Type, path []string, representations ...*
 		}
 		result.element = item
 	case reflect.Map:
-		if t.Key().Kind() != reflect.String {
+		// These keys use the encoder's existing mapKeyString decimal/string
+		// representation. Other key kinds still need explicit wire authority.
+		switch t.Key().Kind() {
+		case reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		default:
 			return nil, fmt.Errorf("map key %s needs explicit wire encoding", t.Key())
 		}
 		element := t.Elem()
@@ -225,9 +230,12 @@ func (c *wireCompiler) fields(target *WireShape, plan *structPlan, path []string
 		if e != nil {
 			return e
 		}
-		if enumeration != nil {
+		if enumeration != nil && enumeration.CollectionItems() == nil {
 			kind := reflect.Int64
-			if enumeration.WireType(false) == "string" {
+			switch enumeration.WireType(false) {
+			case "boolean":
+				kind = reflect.Bool
+			case "string":
 				kind = reflect.String
 			}
 			item = &WireShape{source: field.rType, kind: kind, nullable: field.rType.Kind() == reflect.Pointer, length: -1}
@@ -244,12 +252,13 @@ func (c *wireCompiler) fields(target *WireShape, plan *structPlan, path []string
 			copy.nullable = true
 			item = &copy
 		}
-		if target.additional != nil && (optional || field.omitempty || c.engine.omitEmpty) {
+		optional = optional || field.omitempty || field.omitZero != nil || c.engine.omitEmpty
+		if target.additional != nil && optional {
 			item = target.additional
 		}
 		source := field.metadata
 		source.Index = append(append([]int(nil), indexes...), source.Index...)
-		target.properties = append(target.properties, WireProperty{field: source, name: name, required: !optional && !field.omitempty && !c.engine.omitEmpty, shape: item})
+		target.properties = append(target.properties, WireProperty{field: source, name: name, required: !optional, shape: item})
 	}
 	return nil
 }
