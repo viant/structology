@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/viant/structology/encoding/json/internal/lru"
 	"github.com/viant/tagly/choice"
@@ -164,6 +165,13 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 				if err != nil && diagnostics.record(value.Type(), field.Field.Name, key, member, err) {
 					continue
 				}
+				if err != nil && policy.TimeEpoch == "" {
+					var text string
+					if mismatch, ok := json.Unmarshal(member, &text).(*json.UnmarshalTypeError); ok {
+						mismatch.Type = reflect.TypeFor[time.Time]()
+						return wrapPathError(field.Name, mismatch)
+					}
+				}
 			} else if enumeration != nil {
 				if field.Quoted {
 					return fmt.Errorf("enumAccept conflicts with json string option")
@@ -196,6 +204,9 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 				if hasCustomUnmarshalType(target.Type()) {
 					return err
 				}
+				if isDateTypePathError(err) {
+					return wrapPathError(field.Name, err)
+				}
 				if typeErr, ok := err.(*json.UnmarshalTypeError); ok {
 					copy := *typeErr
 					copy.Struct = value.Type().Name()
@@ -226,18 +237,34 @@ func decodeStandardRepresentation(data []byte, value reflect.Value, metadata *sh
 			pushed := false
 			if collectionState != nil {
 				pushed = collectionState.push(InputStep{Index: index})
-				index++
 			}
 			err := decodeStandardRepresentation(member, target, child, presence, guards, ancestors, strictUnknown, collectionState)
 			if collectionState != nil {
 				collectionState.pop(pushed)
 			}
+			if isDateTypePathError(err) {
+				if value.Kind() == reflect.Map {
+					return wrapPathError("[*]", err)
+				}
+				return wrapPathError(fmt.Sprintf("[%d]", index), err)
+			}
+			index++
 			return err
 		})
 	default:
 		return json.Unmarshal(raw, value.Addr().Interface())
 	}
 }
+
+func isDateTypePathError(err error) bool {
+	path, ok := err.(*PathError)
+	if !ok || path == nil {
+		return false
+	}
+	mismatch, ok := path.Err.(*json.UnmarshalTypeError)
+	return ok && mismatch != nil && mismatch.Type == reflect.TypeFor[time.Time]()
+}
+
 func standardFieldValue(value reflect.Value, index []int) (reflect.Value, error) {
 	for _, i := range index {
 		for value.Kind() == reflect.Pointer {
